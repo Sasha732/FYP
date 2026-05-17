@@ -13,7 +13,7 @@ from email.mime.multipart import MIMEMultipart
 from passlib.context import CryptContext
 from database import (
     get_user_by_email, get_user_by_username,
-    save_otp, verify_otp, update_password,
+    save_otp, verify_otp, update_password, can_send_otp,
 )
 from config import SMTP_HOST, SMTP_PORT, SMTP_EMAIL, SMTP_PASSWORD
 
@@ -173,8 +173,13 @@ def generate_and_send_otp(email: str) -> tuple[str, bool, str]:
     """
     Generates a 6-digit OTP, persists it, and sends it via SMTP.
     Returns (otp_code, success, error_message).
-    The otp_code is returned for dev-mode display only; never expose it in prod UI.
+    Includes a 30-second cooldown to prevent duplicate sends from reruns.
     """
+    if not can_send_otp(email, cooldown_seconds=30):
+        # An OTP was already sent within the last 30 seconds — skip silently.
+        # Return empty string so callers know no new OTP was generated.
+        return "", True, ""
+
     otp = "".join(random.choices(string.digits, k=6))
     save_otp(email, otp, ttl_minutes=10)
 

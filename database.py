@@ -37,6 +37,7 @@ def init_db():
             email      TEXT NOT NULL,
             otp_code   TEXT NOT NULL,
             expires_at DATETIME NOT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             used       INTEGER DEFAULT 0
         );
 
@@ -47,6 +48,11 @@ def init_db():
             expires_at DATETIME NOT NULL
         );
     """)
+    # Migration: add created_at to otp_store for existing DBs that predate this column
+    existing_cols = [row[1] for row in cur.execute("PRAGMA table_info(otp_store)").fetchall()]
+    if "created_at" not in existing_cols:
+        cur.execute("ALTER TABLE otp_store ADD COLUMN created_at DATETIME")
+
     conn.commit()
     conn.close()
 
@@ -100,11 +106,38 @@ def update_password(email, new_hash):
 
 # ── OTP helpers ───────────────────────────────────────────────────────────────
 
-def save_otp(email, otp_code, ttl_minutes=10):
+def can_send_otp(email, cooldown_seconds=30) -> bool:
+    """
+    Returns False if an OTP was already sent for this email within
+    the last `cooldown_seconds`. Prevents duplicate sends from
+    Streamlit reruns hitting the button handler twice.
+    """
     conn = get_connection()
-    conn.execute("DELETE FROM otp_store WHERE email = ?", (email.lower(),))
+    row = conn.execute(
+        """SELECT id FROM otp_store
+           WHERE email=? AND used=0
+           AND created_at > datetime('now', ?)
+           ORDER BY id DESC LIMIT 1""",
+        (email.lower(), f"-{cooldown_seconds} seconds"),
+    ).fetchone()
+    conn.close()
+    return row is None
+
+
+def save_otp(email, otp_code, ttl_minutes=10):
+    """
+    Invalidates any existing unused OTPs for this email, then saves
+    the new one. Uses created_at so the cooldown guard works correctly.
+    """
+    conn = get_connection()
+    # Invalidate previous unused OTPs (don't hard-delete — keeps audit trail)
     conn.execute(
-        "INSERT INTO otp_store (email, otp_code, expires_at) VALUES (?, ?, datetime('now', ?))",
+        "UPDATE otp_store SET used=1 WHERE email=? AND used=0",
+        (email.lower(),),
+    )
+    conn.execute(
+        """INSERT INTO otp_store (email, otp_code, expires_at, created_at)
+           VALUES (?, ?, datetime('now', ?), datetime('now'))""",
         (email.lower(), otp_code, f"+{ttl_minutes} minutes"),
     )
     conn.commit()
